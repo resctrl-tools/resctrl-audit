@@ -1,0 +1,6 @@
+build/
+__pycache__/
+*.pyc
+resctrl-audit-report.html
+.DS_Store
+versions/
