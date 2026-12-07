@@ -10,6 +10,13 @@ from . import __version__
 from .collector import collect_demo, collect_live
 from .report import render_html, render_json, render_summary_md, render_terminal
 
+# Exit codes with --fail-on-leak (without it, a completed scan always exits 0):
+EXIT_CLEAN = 0        # resctrl mounted and readable, no user-space thread exposed to the root mask
+EXIT_LEAK = 1         # root leaks or unconfined workloads detected
+EXIT_ENVIRONMENT = 2  # resctrl not mounted, unreadable, or another environment error (also argparse errors)
+LEAK_VERDICTS = ("PARTIAL_LEAK", "UNCONFINED")
+ENV_VERDICTS = ("RESCTRL_UNAVAILABLE", "RESCTRL_UNREADABLE")
+
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -36,7 +43,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--fail-on-leak",
         action="store_true",
-        help="Exit with code 2 when root leaks or unconfined workloads are detected (CI/monitoring hook)",
+        help=(
+            "Deterministic exit code for cron/CI/monitoring: 0 = resctrl mounted and readable, no leak; "
+            "1 = root leaks or unconfined workloads; 2 = resctrl not mounted, unreadable or environment error"
+        ),
     )
     p.add_argument("--version", action="version", version=f"resctrl-audit {__version__}")
     return p
@@ -52,8 +62,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.html:
         out_path = Path(args.html)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(render_html(res), encoding="utf-8")
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(render_html(res), encoding="utf-8")
+        except OSError as exc:
+            sys.stderr.write(f"resctrl-audit: cannot write HTML report {out_path}: {exc}\n")
+            return EXIT_ENVIRONMENT
         if not args.json and not args.summary_md:
             sys.stderr.write(f"Wrote self-contained HTML report: {out_path}\n")
 
@@ -64,9 +78,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         sys.stdout.write(render_terminal(res))
 
-    if args.fail_on_leak and res.verdict in ("PARTIAL_LEAK", "UNCONFINED"):
-        return 2
-    return 0
+    return exit_code(res.verdict, args.fail_on_leak)
+
+
+def exit_code(verdict: str, fail_on_leak: bool) -> int:
+    """0 / 1 / 2 with --fail-on-leak (never a silent 0 when resctrl is missing); always 0 otherwise."""
+    if not fail_on_leak:
+        return EXIT_CLEAN
+    if verdict in ENV_VERDICTS:
+        return EXIT_ENVIRONMENT
+    if verdict in LEAK_VERDICTS:
+        return EXIT_LEAK
+    return EXIT_CLEAN
 
 
 if __name__ == "__main__":

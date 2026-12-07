@@ -1,9 +1,9 @@
 """Read-only Linux /sys/fs/resctrl and /proc collector.
 
 Written strictly from scratch using documented Linux kernel interfaces:
-  - /sys/fs/resctrl/info/L3/{cbm_mask,min_cbm_bits,num_closids}
-  - /sys/fs/resctrl/{schemata,tasks} and immediate child control groups
-  - /proc/<tid>/{comm,cmdline,status}
+  - /sys/fs/resctrl/info/{L3,L3CODE,L3DATA}/{cbm_mask,min_cbm_bits,num_closids}
+  - /sys/fs/resctrl/{schemata,tasks,cpus_list} and immediate child control groups
+  - /proc/<tid>/{comm,cmdline,status} (status: Tgid, PPid, Uid, Kthread, Cpus_allowed_list)
   - uname / /proc/cpuinfo / lscpu (optional read-only fallback)
 
 Performs zero filesystem writes, zero kernel calls beyond standard read-only
@@ -36,6 +36,7 @@ class HostInfo:
     l3_way_count: int
     l3_min_cbm_bits: int
     num_closids: int
+    l3_cdp: bool = False  # code/data prioritization: schemata holds L3CODE/L3DATA lines instead of L3
 
 
 @dataclass
@@ -49,6 +50,14 @@ class ControlGroup:
     user_tids: int
     kernel_tids: int
     unique_pids: int
+    # CDP only: per-domain masks of the L3CODE / L3DATA lines (schemata_l3 then holds their union).
+    schemata_l3code: Dict[str, str] = field(default_factory=dict)
+    schemata_l3data: Dict[str, str] = field(default_factory=dict)
+    code_way_count: int = 0
+    data_way_count: int = 0
+    # CPUs assigned to the group (cpus_list). Root-group tasks running on these CPUs use this group's mask.
+    cpus_list: str = ""
+    cpu_count: int = 0
 
 
 @dataclass
@@ -81,6 +90,14 @@ class AuditResult:
     leaking_processes: List[LeakingProcess] = field(default_factory=list)
     overlaps: List[str] = field(default_factory=list)
     recommendations: List[str] = field(default_factory=list)
+    # Root-group user threads whose CPU affinity (Cpus_allowed_list) lies entirely on CPUs assigned to child
+    # groups: per the resctrl rules they always run with those groups' masks, never with the root mask.
+    cpu_confined_root_tids: int = 0
+    cpu_confined_processes: List[LeakingProcess] = field(default_factory=list)
+    # Root-group user threads allowed on both CPU-assigned and unassigned CPUs: counted as leaks (exposed
+    # to the root mask whenever they run outside the assigned CPUs).
+    cpu_partial_root_tids: int = 0
+    read_errors: List[str] = field(default_factory=list)
     footer: str = FOOTER_LINE
 
     def to_dict(self) -> dict:
@@ -108,28 +125,83 @@ def _popcount(val: int) -> int:
     return bin(val & ((1 << 64) - 1)).count("1")
 
 
-def _parse_l3_schemata(text: Optional[str]) -> Dict[str, str]:
-    """Parse Linux resctrl schemata lines like `L3:0=fff;1=fff`."""
-    out: Dict[str, str] = {}
+L3_RESOURCES = ("L3", "L3CODE", "L3DATA")
+
+
+def _parse_schemata(text: Optional[str]) -> Dict[str, Dict[str, str]]:
+    """Parse resctrl schemata lines `L3:0=fff;1=fff`, and with CDP `L3CODE:0=..` / `L3DATA:0=..`.
+
+    Returns {resource: {domain: mask_hex}} for the L3 resources only (MB and others are ignored).
+    """
+    out: Dict[str, Dict[str, str]] = {}
     if not text:
         return out
     for line in text.splitlines():
         line = line.strip()
-        if not line or not line.startswith("L3:"):
+        if ":" not in line:
             continue
-        payload = line.split(":", 1)[1].strip()
+        res, payload = line.split(":", 1)
+        res = res.strip().upper()
+        if res not in L3_RESOURCES or res in out:
+            continue
+        doms: Dict[str, str] = {}
         for part in payload.split(";"):
             part = part.strip()
             if "=" not in part:
                 continue
             dom, mask = part.split("=", 1)
-            out[dom.strip()] = mask.strip().lower()
-        break
+            doms[dom.strip()] = mask.strip().lower()
+        out[res] = doms
     return out
 
 
+def _effective_l3(parsed: Dict[str, Dict[str, str]]) -> Dict[str, str]:
+    """Per-domain L3 mask a group can allocate into: the L3 line, or with CDP the union of code and data."""
+    if parsed.get("L3"):
+        return dict(parsed["L3"])
+    code, data = parsed.get("L3CODE", {}), parsed.get("L3DATA", {})
+    out: Dict[str, str] = {}
+    for dom in list(code) + [d for d in data if d not in code]:
+        out[dom] = f"{_parse_hex_mask(code.get(dom, '0')) | _parse_hex_mask(data.get(dom, '0')):x}"
+    return out
+
+
+def _parse_l3_schemata(text: Optional[str]) -> Dict[str, str]:
+    """Backward-compatible helper: effective per-domain L3 masks (L3 line, or CDP code|data union)."""
+    return _effective_l3(_parse_schemata(text))
+
+
+def _first_mask_int(doms: Dict[str, str]) -> int:
+    return _parse_hex_mask(next(iter(doms.values()))) if doms else 0
+
+
+def _parse_cpu_list(text: Optional[str]) -> set:
+    """Parse a Linux cpulist such as `0-3,8,10-11` (empty or unreadable -> empty set)."""
+    cpus: set = set()
+    if not text:
+        return cpus
+    for part in text.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            if lo.strip().isdigit() and hi.strip().isdigit() and int(lo) <= int(hi):
+                cpus.update(range(int(lo), int(hi) + 1))
+        elif part.isdigit():
+            cpus.add(int(part))
+    return cpus
+
+
 def _read_tasks_file(path: Path) -> List[int]:
+    return _read_tasks_checked(path) or []
+
+
+def _read_tasks_checked(path: Path) -> Optional[List[int]]:
+    """Thread IDs listed in a resctrl tasks file, or None if the file cannot be read."""
     text = _read_text(path)
+    if text is None:
+        return None
     if not text:
         return []
     tids: List[int] = []
@@ -142,6 +214,11 @@ def _read_tasks_file(path: Path) -> List[int]:
 
 def _inspect_proc_task(proc_root: Path, tid: int) -> Tuple[int, str, str, str, bool]:
     """Return (tgid, comm, cmdline, uid_str, is_kernel_thread)."""
+    return _inspect_proc_task_full(proc_root, tid)[:5]
+
+
+def _inspect_proc_task_full(proc_root: Path, tid: int) -> Tuple[int, str, str, str, bool, Optional[set]]:
+    """Return (tgid, comm, cmdline, uid_str, is_kernel_thread, allowed_cpus or None if unknown)."""
     tdir = proc_root / str(tid)
     status_txt = _read_text(tdir / "status")
     comm = (_read_text(tdir / "comm") or "").strip()
@@ -156,6 +233,7 @@ def _inspect_proc_task(proc_root: Path, tid: int) -> Tuple[int, str, str, str, b
     ppid = -1
     uid_str = "unknown"
     is_kthread = False
+    allowed: Optional[set] = None
 
     if status_txt:
         for line in status_txt.splitlines():
@@ -175,6 +253,8 @@ def _inspect_proc_task(proc_root: Path, tid: int) -> Tuple[int, str, str, str, b
                 val = line.split(":", 1)[1].strip()
                 if val == "1":
                     is_kthread = True
+            elif line.startswith("Cpus_allowed_list:"):
+                allowed = _parse_cpu_list(line.split(":", 1)[1]) or None
             elif not comm and line.startswith("Name:"):
                 comm = line.split(":", 1)[1].strip()
 
@@ -197,7 +277,7 @@ def _inspect_proc_task(proc_root: Path, tid: int) -> Tuple[int, str, str, str, b
     if not cleaned:
         cleaned = f"[{comm}]" if is_kthread else comm
 
-    return tgid, comm, cleaned, uid_str, is_kthread
+    return tgid, comm, cleaned, uid_str, is_kthread, allowed
 
 
 def _detect_cpu_and_sockets(proc_root: Path) -> Tuple[str, int, int]:
@@ -241,23 +321,27 @@ def _detect_cpu_and_sockets(proc_root: Path) -> Tuple[str, int, int]:
     return model, logical_cpus, sockets
 
 
-def _detect_overlaps(groups: List[ControlGroup], full_mask: int) -> List[str]:
+def _detect_overlaps(groups: List[ControlGroup], full_mask: int, exposed_root_tids: Optional[int] = None) -> List[str]:
+    """Ways that root '/' shares with each child group (per L3 line, or per L3CODE / L3DATA line with CDP)."""
     notes: List[str] = []
     if full_mask <= 0:
         return notes
     child_groups = [g for g in groups if not g.is_root and g.schemata_l3]
     root_group = next((g for g in groups if g.is_root), None)
+    exposed = root_group.user_tids if (root_group and exposed_root_tids is None) else (exposed_root_tids or 0)
 
-    if root_group and root_group.user_tids > 0 and root_group.schemata_l3 and child_groups:
-        root_first_mask = _parse_hex_mask(next(iter(root_group.schemata_l3.values())))
+    if root_group and exposed > 0 and root_group.schemata_l3 and child_groups:
+        cdp = bool(root_group.schemata_l3code or root_group.schemata_l3data)
+        lines = ([("L3CODE", "schemata_l3code"), ("L3DATA", "schemata_l3data")] if cdp else [("L3", "schemata_l3")])
         for cg in child_groups:
-            cg_first_mask = _parse_hex_mask(next(iter(cg.schemata_l3.values())))
-            overlap_ways = _popcount(root_first_mask & cg_first_mask)
-            if overlap_ways > 0:
-                notes.append(
-                    f"Root group '/' ({root_group.user_tids} user threads, mask 0x{root_first_mask:x}) "
-                    f"overlaps {overlap_ways} L3 way(s) with '{cg.name}' (mask 0x{cg_first_mask:x})."
-                )
+            for label, attr in lines:
+                rmask, cmask = _first_mask_int(getattr(root_group, attr)), _first_mask_int(getattr(cg, attr))
+                overlap_ways = _popcount(rmask & cmask)
+                if overlap_ways > 0:
+                    notes.append(
+                        f"Root group '/' ({exposed} user threads, {label} mask 0x{rmask:x}) "
+                        f"overlaps {overlap_ways} {label} way(s) with '{cg.name}' (mask 0x{cmask:x})."
+                    )
     return notes
 
 
@@ -267,8 +351,17 @@ def _build_recommendations(
     leaked_tids: int,
     overlaps: List[str],
     top_leaks: List[LeakingProcess],
+    cpu_confined: int = 0,
+    cpu_partial: int = 0,
+    read_errors: Optional[List[str]] = None,
 ) -> List[str]:
     recs: List[str] = []
+    if verdict == "RESCTRL_UNREADABLE":
+        recs.append(
+            "Some resctrl files could not be read (" + ", ".join(read_errors or []) + "). "
+            "Run the audit as root, or check the permissions of /sys/fs/resctrl."
+        )
+        return recs
     if not resctrl_mounted:
         recs.append(
             "Mount the Linux resctrl filesystem (mount -t resctrl resctrl /sys/fs/resctrl) "
@@ -295,6 +388,16 @@ def _build_recommendations(
         recs.append(
             "Root group L3 bitmask currently overlaps child control groups — any thread falling back to '/' can evict protected cache ways."
         )
+    if cpu_confined:
+        recs.append(
+            f"{cpu_confined} root-group thread(s) are confined only by CPU assignment (cpus_list): they stay isolated "
+            "as long as their CPU affinity does not change. Placing them in a task group as well is more robust."
+        )
+    if cpu_partial:
+        recs.append(
+            f"{cpu_partial} root-group thread(s) may run both on CPU-assigned and unassigned CPUs: they use the "
+            "root mask whenever they run outside the assigned CPUs (counted as leaks)."
+        )
     return recs
 
 
@@ -309,9 +412,13 @@ def collect_live(
     now_utc = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     model, logical_cpus, sockets = _detect_cpu_and_sockets(ppath)
-    cbm_raw = _read_text(rpath / "info" / "L3" / "cbm_mask")
-    min_bits_raw = _read_text(rpath / "info" / "L3" / "min_cbm_bits")
-    closids_raw = _read_text(rpath / "info" / "L3" / "num_closids")
+    # With CDP (mount -o cdp) the kernel exposes info/L3CODE and info/L3DATA instead of info/L3.
+    info_dir = next((rpath / "info" / r for r in L3_RESOURCES if (rpath / "info" / r / "cbm_mask").is_file()),
+                    rpath / "info" / "L3")
+    cbm_raw = _read_text(info_dir / "cbm_mask")
+    min_bits_raw = _read_text(info_dir / "min_cbm_bits")
+    closids_raw = _read_text(info_dir / "num_closids")
+    cdp = info_dir.name in ("L3CODE", "L3DATA")
 
     resctrl_mounted = cbm_raw is not None and (rpath / "tasks").is_file()
     full_mask = _parse_hex_mask(cbm_raw) if cbm_raw else 0
@@ -331,17 +438,18 @@ def collect_live(
         l3_way_count=way_count,
         l3_min_cbm_bits=min_cbm_bits,
         num_closids=num_closids,
+        l3_cdp=cdp,
     )
 
-    if not resctrl_mounted:
+    def _empty(verdict: str, reason: str, errors: Optional[List[str]] = None) -> AuditResult:
         return AuditResult(
             tool="resctrl-audit",
             version=__version__,
             generated_at_utc=now_utc,
             mode="live",
             read_only=True,
-            verdict="RESCTRL_UNAVAILABLE",
-            verdict_reason=f"Read-only resctrl interface not found under {resctrl_root}.",
+            verdict=verdict,
+            verdict_reason=reason,
             host=host,
             coverage_pct=0.0,
             total_user_tids=0,
@@ -351,8 +459,13 @@ def collect_live(
             groups=[],
             leaking_processes=[],
             overlaps=[],
-            recommendations=_build_recommendations(False, "RESCTRL_UNAVAILABLE", 0, [], []),
+            recommendations=_build_recommendations(verdict != "RESCTRL_UNAVAILABLE", verdict, 0, [], [],
+                                                   read_errors=errors),
+            read_errors=errors or [],
         )
+
+    if not resctrl_mounted:
+        return _empty("RESCTRL_UNAVAILABLE", f"Read-only resctrl interface not found under {resctrl_root}.")
 
     # Enumerate root group + immediate child control groups (excluding info/ and mon_*)
     group_entries: List[Tuple[str, bool, Path]] = [("/", True, rpath)]
@@ -367,9 +480,35 @@ def collect_live(
     except OSError:
         pass
 
+    # Read every group's files first: an unreadable tasks or schemata file makes the whole scan unreliable.
+    read_errors: List[str] = []
+    raw: List[Tuple[str, bool, Path, List[int], Optional[str], str]] = []
+    for gname, is_root, gdir in group_entries:
+        tids = _read_tasks_checked(gdir / "tasks")
+        schem = _read_text(gdir / "schemata")
+        if tids is None:
+            read_errors.append(str(gdir / "tasks"))
+        if schem is None:
+            read_errors.append(str(gdir / "schemata"))
+        cpus_raw = (_read_text(gdir / "cpus_list") or "").strip()
+        raw.append((gname, is_root, gdir, tids or [], schem, cpus_raw))
+    if read_errors:
+        return _empty("RESCTRL_UNREADABLE",
+                      f"resctrl is mounted under {resctrl_root} but {len(read_errors)} file(s) could not be read.",
+                      read_errors)
+
+    # CPUs assigned to child groups. Per the resctrl rules, a root-group task running on such a CPU
+    # uses that group's schemata instead of the root one.
+    cpu_owner: Dict[int, str] = {}
+    for gname, is_root, _gdir, _tids, _schem, cpus_raw in raw:
+        if not is_root:
+            for cpu in _parse_cpu_list(cpus_raw):
+                cpu_owner.setdefault(cpu, gname)
+
     # Inspect tasks per group and count total threads per TGID across all groups
     pid_total_threads: Dict[int, int] = defaultdict(int)
     root_pid_threads: Dict[int, int] = defaultdict(int)
+    cpu_pid_threads: Dict[Tuple[int, str], int] = defaultdict(int)
     pid_meta: Dict[int, Tuple[str, str, str]] = {}
 
     groups: List[ControlGroup] = []
@@ -377,20 +516,22 @@ def collect_live(
     confined_user_tids = 0
     leaked_root_user_tids = 0
     kernel_tids_ignored = 0
+    cpu_confined = 0
+    cpu_partial = 0
 
-    for gname, is_root, gdir in group_entries:
-        schemata_l3 = _parse_l3_schemata(_read_text(gdir / "schemata"))
-        g_mask = _parse_hex_mask(next(iter(schemata_l3.values()))) if schemata_l3 else full_mask
+    for gname, is_root, gdir, tids, schem, cpus_raw in raw:
+        parsed = _parse_schemata(schem)
+        schemata_l3 = _effective_l3(parsed)
+        g_mask = _first_mask_int(schemata_l3) if schemata_l3 else full_mask
         g_ways = _popcount(g_mask)
         share_pct = round((100.0 * g_ways / way_count), 1) if way_count > 0 else 0.0
 
-        tids = _read_tasks_file(gdir / "tasks")
         g_user = 0
         g_kern = 0
         g_pids = set()
 
         for tid in tids:
-            tgid, comm, cmdline, uid_str, is_kthread = _inspect_proc_task(ppath, tid)
+            tgid, comm, cmdline, uid_str, is_kthread, allowed = _inspect_proc_task_full(ppath, tid)
             if is_kthread:
                 g_kern += 1
                 kernel_tids_ignored += 1
@@ -400,15 +541,22 @@ def collect_live(
             pid_total_threads[tgid] += 1
             if tgid not in pid_meta:
                 pid_meta[tgid] = (comm, cmdline, uid_str)
-            if is_root:
+            if not is_root:
+                confined_user_tids += 1
+                continue
+            owners = {cpu_owner.get(c) for c in allowed} if (allowed and cpu_owner) else set()
+            if owners and None not in owners:
+                cpu_confined += 1
+                confined_user_tids += 1
+                cpu_pid_threads[(tgid, "+".join(sorted(owners)))] += 1
+            else:
+                if len(owners) > 1:  # some allowed CPUs are assigned to a group, others are not
+                    cpu_partial += 1
+                leaked_root_user_tids += 1
                 root_pid_threads[tgid] += 1
 
         total_user_tids += g_user
-        if is_root:
-            leaked_root_user_tids += g_user
-        else:
-            confined_user_tids += g_user
-
+        cpu_set = _parse_cpu_list(cpus_raw)
         groups.append(
             ControlGroup(
                 name=gname,
@@ -420,26 +568,37 @@ def collect_live(
                 user_tids=g_user,
                 kernel_tids=g_kern,
                 unique_pids=len(g_pids),
+                schemata_l3code=parsed.get("L3CODE", {}),
+                schemata_l3data=parsed.get("L3DATA", {}),
+                code_way_count=_popcount(_first_mask_int(parsed.get("L3CODE", {}))),
+                data_way_count=_popcount(_first_mask_int(parsed.get("L3DATA", {}))),
+                cpus_list=cpus_raw,
+                cpu_count=len(cpu_set),
             )
         )
 
-    leaking_processes = [
-        LeakingProcess(
-            pid=pid,
-            comm=pid_meta[pid][0],
-            cmdline=pid_meta[pid][1],
-            user=pid_meta[pid][2],
-            thread_count_in_root=cnt,
-            total_threads_seen=pid_total_threads[pid],
-        )
-        for pid, cnt in root_pid_threads.items()
-    ]
-    leaking_processes.sort(key=lambda p: (-p.thread_count_in_root, p.comm, p.pid))
-    if top_n > 0:
-        leaking_processes = leaking_processes[:top_n]
+    def _procs(counts: Dict, group_of=lambda key: "/") -> List[LeakingProcess]:
+        out = []
+        for key, cnt in counts.items():
+            pid = key[0] if isinstance(key, tuple) else key
+            out.append(LeakingProcess(
+                pid=pid,
+                comm=pid_meta[pid][0],
+                cmdline=pid_meta[pid][1],
+                user=pid_meta[pid][2],
+                thread_count_in_root=cnt,
+                total_threads_seen=pid_total_threads[pid],
+                group_name=group_of(key),
+            ))
+        out.sort(key=lambda p: (-p.thread_count_in_root, p.comm, p.pid))
+        return out[:top_n] if top_n > 0 else out
+
+    leaking_processes = _procs(root_pid_threads)
+    cpu_confined_processes = _procs(cpu_pid_threads, group_of=lambda key: key[1])
 
     has_child_groups = any(not g.is_root for g in groups)
     coverage_pct = round((100.0 * confined_user_tids / total_user_tids), 1) if total_user_tids > 0 else 100.0
+    via_cpu = f" ({cpu_confined} of them through CPU-assigned groups)" if cpu_confined else ""
 
     if not has_child_groups and leaked_root_user_tids > 0:
         verdict = "UNCONFINED"
@@ -456,11 +615,12 @@ def collect_live(
     else:
         verdict = "CLEAN"
         verdict_reason = (
-            f"100.0% of observed user-space threads ({confined_user_tids}) are isolated inside explicit control groups."
+            f"100.0% of observed user-space threads ({confined_user_tids}) are isolated inside explicit control groups{via_cpu}."
         )
 
-    overlaps = _detect_overlaps(groups, full_mask)
-    recs = _build_recommendations(True, verdict, leaked_root_user_tids, overlaps, leaking_processes)
+    overlaps = _detect_overlaps(groups, full_mask, exposed_root_tids=leaked_root_user_tids)
+    recs = _build_recommendations(True, verdict, leaked_root_user_tids, overlaps, leaking_processes,
+                                  cpu_confined=cpu_confined, cpu_partial=cpu_partial)
 
     return AuditResult(
         tool="resctrl-audit",
@@ -480,6 +640,9 @@ def collect_live(
         leaking_processes=leaking_processes,
         overlaps=overlaps,
         recommendations=recs,
+        cpu_confined_root_tids=cpu_confined,
+        cpu_confined_processes=cpu_confined_processes,
+        cpu_partial_root_tids=cpu_partial,
     )
 
 

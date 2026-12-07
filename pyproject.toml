@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "resctrl-audit"
-version = "0.1.0"
+version = "0.2.0"
 description = "Read-only Linux /sys/fs/resctrl root-group leak detector and L3 cache partition auditor"
 readme = "README.md"
 license = { text = "Apache-2.0" }

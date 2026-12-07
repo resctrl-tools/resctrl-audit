@@ -23,6 +23,9 @@ test: c-tool
 	./$(BUILD)/resctrl-leak-scan --demo --json > $(BUILD)/c_demo.json
 	@grep -q '"read_only": true' $(BUILD)/c_demo.json
 	@grep -q '"verdict": "PARTIAL_LEAK"' $(BUILD)/c_demo.json
+	@grep -q '"l3_cdp": false' $(BUILD)/c_demo.json
+	@./$(BUILD)/resctrl-leak-scan --demo --fail-on-leak > /dev/null; test $$? -eq 1
+	@./$(BUILD)/resctrl-leak-scan --resctrl-root /nonexistent --fail-on-leak > /dev/null; test $$? -eq 2
 	@echo "PASS: all Python and C11 resctrl-audit checks passed!"
 
 clean:

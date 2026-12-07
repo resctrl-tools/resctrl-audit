@@ -25,26 +25,49 @@ def _mask_bits(mask_hex: str, width: int) -> List[int]:
     return [1 if (val & (1 << bit)) else 0 for bit in range(w - 1, -1, -1)]
 
 
+def _mask_label(g: ControlGroup) -> str:
+    """`0xff`, or with CDP `C:0xff D:0x3f` (code / data masks, domain 0)."""
+    if g.schemata_l3code or g.schemata_l3data:
+        code = next(iter(g.schemata_l3code.values()), "-")
+        data = next(iter(g.schemata_l3data.values()), "-")
+        return f"C:0x{code} D:0x{data}"
+    m = next(iter(g.schemata_l3.values()), "-") if g.schemata_l3 else "-"
+    return f"0x{m}" if m != "-" else "-"
+
+
+def _cpus_label(g: ControlGroup) -> str:
+    if g.cpus_list:
+        return g.cpus_list
+    return "(default)" if g.is_root else "-"
+
+
+def _cpu_note(res: AuditResult) -> str:
+    if not res.cpu_confined_root_tids:
+        return ""
+    return f" | {res.cpu_confined_root_tids} root thread(s) confined by CPU-assigned groups (cpus_list)"
+
+
 def render_terminal(res: AuditResult) -> str:
     h = res.host
     lines = [
         f"resctrl-audit v{res.version} ({res.mode}, 100% read-only) — {h.hostname}",
         f"Host: {h.cpu_model} | {h.kernel} ({h.arch}) | {h.logical_cpus} CPUs, {h.sockets} socket(s)",
-        f"resctrl: {'MOUNTED' if h.resctrl_mounted else 'NOT MOUNTED'} | L3 mask: {h.l3_cbm_mask_hex} ({h.l3_way_count} ways, {h.num_closids} CLOSIDs)",
+        f"resctrl: {'MOUNTED' if h.resctrl_mounted else 'NOT MOUNTED'} | L3 mask: {h.l3_cbm_mask_hex} ({h.l3_way_count} ways, {h.num_closids} CLOSIDs)"
+        + (" | CDP: L3CODE/L3DATA" if h.l3_cdp else ""),
         "-" * 78,
         f"VERDICT: {res.verdict} — {res.verdict_reason}",
         f"Coverage: {res.coverage_pct:.1f}% confined ({res.confined_user_tids}/{res.total_user_tids} user threads) | "
-        f"Root leaks: {res.leaked_root_user_tids} user threads ({res.kernel_tids_ignored} kernel threads ignored)",
+        f"Root leaks: {res.leaked_root_user_tids} user threads ({res.kernel_tids_ignored} kernel threads ignored)"
+        + _cpu_note(res),
     ]
 
     if res.groups:
         lines.append("")
         lines.append("Control groups:")
-        lines.append(f"  {'GROUP':<20} {'L3 MASK':<14} {'WAYS':<12} {'USER_TIDS':>10} {'PIDS':>6}")
+        lines.append(f"  {'GROUP':<20} {'L3 MASK':<18} {'WAYS':<12} {'USER_TIDS':>10} {'PIDS':>6}  CPUS")
         for g in res.groups:
-            m = next(iter(g.schemata_l3.values()), "-") if g.schemata_l3 else "-"
             ways_s = f"{g.way_count}/{h.l3_way_count} ({g.share_pct:.0f}%)" if h.l3_way_count else "-"
-            lines.append(f"  {g.name:<20} {('0x' + m if m != '-' else '-'):<14} {ways_s:<12} {g.user_tids:>10} {g.unique_pids:>6}")
+            lines.append(f"  {g.name:<20} {_mask_label(g):<18} {ways_s:<12} {g.user_tids:>10} {g.unique_pids:>6}  {_cpus_label(g)}")
 
     if res.leaking_processes:
         lines.append("")
@@ -54,11 +77,24 @@ def render_terminal(res: AuditResult) -> str:
             cmd = p.cmdline if len(p.cmdline) <= 68 else p.cmdline[:65] + "..."
             lines.append(f"  {p.pid:<8} {p.thread_count_in_root:>8} {p.comm:<18} {cmd}")
 
+    if res.cpu_confined_processes:
+        lines.append("")
+        lines.append("Root '/' threads confined by CPU-assigned groups (cpus_list, not counted as leaks):")
+        lines.append(f"  {'PID':<8} {'THREADS':>8} {'COMM':<18} CPU GROUP")
+        for p in res.cpu_confined_processes:
+            lines.append(f"  {p.pid:<8} {p.thread_count_in_root:>8} {p.comm:<18} {p.group_name}")
+
     if res.overlaps:
         lines.append("")
         lines.append("L3 bitmask overlaps detected:")
         for o in res.overlaps:
             lines.append(f"  ! {o}")
+
+    if res.read_errors:
+        lines.append("")
+        lines.append("Unreadable resctrl files:")
+        for e in res.read_errors:
+            lines.append(f"  ! {e}")
 
     lines.append("")
     lines.append(res.footer)
@@ -72,22 +108,24 @@ def render_summary_md(res: AuditResult) -> str:
         f"### resctrl-audit Summary — `{h.hostname}` (`{res.verdict}`)",
         "",
         f"- **Host:** `{h.cpu_model}` · `{h.kernel}` (`{h.logical_cpus}` logical CPUs, `{h.sockets}` socket(s))",
-        f"- **L3 resctrl:** `{'mounted' if h.resctrl_mounted else 'not mounted'}` · mask `{h.l3_cbm_mask_hex}` (`{h.l3_way_count}` ways, `{h.num_closids}` CLOSIDs)",
-        f"- **Isolation coverage:** **{res.coverage_pct:.1f}%** (`{res.confined_user_tids}` confined / `{res.total_user_tids}` user threads; **`{res.leaked_root_user_tids}` leaking in root `/`**; `{res.kernel_tids_ignored}` kernel threads ignored)",
+        f"- **L3 resctrl:** `{'mounted' if h.resctrl_mounted else 'not mounted'}` · mask `{h.l3_cbm_mask_hex}` (`{h.l3_way_count}` ways, `{h.num_closids}` CLOSIDs)"
+        + (" · CDP (`L3CODE`/`L3DATA`)" if h.l3_cdp else ""),
+        f"- **Isolation coverage:** **{res.coverage_pct:.1f}%** (`{res.confined_user_tids}` confined / `{res.total_user_tids}` user threads; **`{res.leaked_root_user_tids}` leaking in root `/`**; `{res.kernel_tids_ignored}` kernel threads ignored)"
+        + (f" · `{res.cpu_confined_root_tids}` root threads confined by CPU-assigned groups (`cpus_list`)" if res.cpu_confined_root_tids else ""),
         f"- **Assessment:** {res.verdict_reason}",
     ]
 
     if res.groups:
         lines += [
             "",
-            "| Control Group | L3 Mask (Domain 0) | L3 Ways | User Threads | Unique PIDs |",
-            "|---|---|---:|---:|---:|",
+            "| Control Group | L3 Mask (Domain 0) | L3 Ways | User Threads | Unique PIDs | CPUs |",
+            "|---|---|---:|---:|---:|---|",
         ]
         for g in res.groups:
-            m = next(iter(g.schemata_l3.values()), "-") if g.schemata_l3 else "-"
-            m_disp = f"`0x{m}`" if m != "-" else "—"
+            m = _mask_label(g)
+            m_disp = f"`{m}`" if m != "-" else "—"
             lines.append(
-                f"| `{g.name}` | {m_disp} | {g.way_count}/{h.l3_way_count} ({g.share_pct:.0f}%) | {g.user_tids} | {g.unique_pids} |"
+                f"| `{g.name}` | {m_disp} | {g.way_count}/{h.l3_way_count} ({g.share_pct:.0f}%) | {g.user_tids} | {g.unique_pids} | {_cpus_label(g)} |"
             )
 
     if res.leaking_processes:
@@ -103,6 +141,22 @@ def render_summary_md(res: AuditResult) -> str:
             if len(cmd) > 84:
                 cmd = cmd[:81] + "..."
             lines.append(f"| `{p.pid}` | **{p.thread_count_in_root}** | `{p.comm}` | `{cmd}` |")
+
+    if res.cpu_confined_processes:
+        lines += [
+            "",
+            "**Root `/` threads confined by CPU-assigned groups (`cpus_list`, not counted as leaks):**",
+            "",
+            "| PID | Threads | Process | CPU group |",
+            "|---:|---:|---|---|",
+        ]
+        for p in res.cpu_confined_processes[:10]:
+            lines.append(f"| `{p.pid}` | {p.thread_count_in_root} | `{p.comm}` | `{p.group_name}` |")
+
+    if res.read_errors:
+        lines += ["", "**Unreadable resctrl files:**"]
+        for e in res.read_errors:
+            lines.append(f"- `{e}`")
 
     if res.overlaps:
         lines += ["", "**Cache-way overlap warnings:**"]
@@ -143,6 +197,7 @@ _VERDICT_TONE = {
     "PARTIAL_LEAK": "warn",
     "UNCONFINED": "bad",
     "RESCTRL_UNAVAILABLE": "muted",
+    "RESCTRL_UNREADABLE": "bad",
 }
 
 
@@ -173,6 +228,8 @@ def _group_colors(groups: List[ControlGroup]) -> dict:
 def _headline(res: AuditResult) -> str:
     if not res.host.resctrl_mounted or res.verdict == "RESCTRL_UNAVAILABLE":
         return "resctrl is not mounted: <span class=\"muted-hl\">no L3 cache isolation</span> on this host."
+    if res.verdict == "RESCTRL_UNREADABLE":
+        return "resctrl is mounted but <span class=\"hl-bad\">could not be read</span>: run the audit as root."
     if res.total_user_tids <= 0:
         return "No user-space threads were observed on this host."
     if res.leaked_root_user_tids > 0:
@@ -187,27 +244,36 @@ def _headline(res: AuditResult) -> str:
 def _render_donut(res: AuditResult, colors: dict) -> str:
     esc = _html.escape
     total = res.total_user_tids
-    segs = sorted((g for g in res.groups if g.user_tids > 0), key=lambda g: (g.is_root, -g.user_tids))
+    # (label, threads, color, is_root): root '/' is split into exposed threads and CPU-confined ones.
+    segs = []
+    for g in sorted((g for g in res.groups if g.user_tids > 0), key=lambda g: (g.is_root, -g.user_tids)):
+        if g.is_root:
+            exposed = max(g.user_tids - res.cpu_confined_root_tids, 0)
+            if res.cpu_confined_root_tids:
+                segs.append(("/ via CPU-assigned groups", res.cpu_confined_root_tids, "#7fdcf0", False))
+            if exposed:
+                segs.append(("/ (root, unconfined)", exposed, colors[g.name], True))
+        else:
+            segs.append((g.name, g.user_tids, colors[g.name], False))
     circ = 2 * math.pi * 42  # real circumference: pathLength is ignored when CSS animates the dash array
     circles = ['<circle class="donut-track" cx="50" cy="50" r="42"></circle>']
     legend = []
     if total > 0:
         gap = 0.9 if len(segs) > 1 else 0.0
         offset = 0.0
-        for g in segs:
-            pct = 100.0 * g.user_tids / total
+        for label, n, color, _is_root in segs:
+            pct = 100.0 * n / total
             dash = max(pct - gap, 0.05) * circ / 100.0
-            label = "/ (root, unconfined)" if g.is_root else g.name
             circles.append(
                 f'<circle class="donut-seg" cx="50" cy="50" r="42" '
-                f'style="stroke:{colors[g.name]}" stroke-dasharray="{dash:.3f} {circ - dash:.3f}" '
-                f'stroke-dashoffset="{-offset * circ / 100.0:.3f}"><title>{esc(label)}: {g.user_tids} threads ({pct:.1f}%)</title></circle>'
+                f'style="stroke:{color}" stroke-dasharray="{dash:.3f} {circ - dash:.3f}" '
+                f'stroke-dashoffset="{-offset * circ / 100.0:.3f}"><title>{esc(label)}: {n} threads ({pct:.1f}%)</title></circle>'
             )
             offset += pct
             legend.append(
-                f'<li><span class="sw" style="background:{colors[g.name]}"></span>'
+                f'<li><span class="sw" style="background:{color}"></span>'
                 f'<span class="lg-name">{esc(label)}</span>'
-                f'<span class="lg-val">{g.user_tids}</span><span class="lg-pct">{pct:.1f}%</span></li>'
+                f'<span class="lg-val">{n}</span><span class="lg-pct">{pct:.1f}%</span></li>'
             )
     if not legend:
         legend.append('<li class="lg-empty">No user-space threads observed.</li>')
@@ -259,7 +325,7 @@ def _render_way_map(res: AuditResult, colors: dict) -> str:
                 cells.append(f'<span class="wm-cell off" title="{esc(g.name)} · way {way}: not assigned"></span>')
         tag = ""
         if g.is_root:
-            tag = (' <span class="tag tag-bad">unconfined</span>' if g.user_tids > 0
+            tag = (' <span class="tag tag-bad">unconfined</span>' if res.leaked_root_user_tids > 0
                    else ' <span class="tag">default</span>')
         rows.append(
             f'<div class="wm-row"><span class="wm-label"><code>{esc(g.name)}</code>{tag}'
@@ -291,7 +357,7 @@ def _exposure_chips(res: AuditResult) -> str:
     """Per protected group: how many of its reserved ways unconfined root threads can evict."""
     esc = _html.escape
     root = next((g for g in res.groups if g.is_root), None)
-    if not root or root.user_tids <= 0:
+    if not root or res.leaked_root_user_tids <= 0:
         return ""
     rmask = _mask_int(_first_mask(root))
     chips = []
@@ -471,8 +537,8 @@ def render_html(res: AuditResult) -> str:
 
     group_rows = []
     for g in res.groups:
-        m = _first_mask(g) if g.schemata_l3 else "-"
-        m_disp = f"0x{m}" if m != "-" else "—"
+        ml = _mask_label(g)
+        m_disp = "—" if ml == "-" else ml
         tag = ' <span class="tag tag-bad">root</span>' if g.is_root and g.user_tids > 0 else (
             ' <span class="tag">root</span>' if g.is_root else "")
         group_rows.append(
@@ -481,10 +547,28 @@ def render_html(res: AuditResult) -> str:
             f'<td class="num">{g.way_count}/{h.l3_way_count} <span class="muted">({g.share_pct:.0f}%)</span></td>'
             f'<td class="num"><strong>{g.user_tids}</strong></td>'
             f'<td class="num">{g.kernel_tids}</td>'
-            f'<td class="num">{g.unique_pids}</td></tr>'
+            f'<td class="num">{g.unique_pids}</td>'
+            f'<td><code>{esc(_cpus_label(g))}</code></td></tr>'
         )
     if not group_rows:
-        group_rows.append('<tr><td colspan="6" class="empty">No resctrl control groups found.</td></tr>')
+        group_rows.append('<tr><td colspan="7" class="empty">No resctrl control groups found.</td></tr>')
+
+    cpu_html = ""
+    if res.cpu_confined_processes:
+        items = "".join(
+            f"<li><code>{esc(p.comm)}</code> <span class=\"muted\">pid {p.pid}</span> · <strong>{p.thread_count_in_root}</strong> thr "
+            f"→ <code>{esc(p.group_name)}</code></li>"
+            for p in res.cpu_confined_processes
+        )
+        cpu_html = (
+            '<div class="alert alert-info"><p class="alert-title">Confined by CPU-assigned groups (cpus_list)</p>'
+            f"<p>{res.cpu_confined_root_tids} thread(s) listed in root <code>/</code> can only run on CPUs assigned to a "
+            "child group, so they use that group's mask, not the root one. They are not counted as leaks.</p>"
+            f"<ul>{items}</ul></div>"
+        )
+    if res.read_errors:
+        items = "".join(f"<li><code>{esc(e)}</code></li>" for e in res.read_errors)
+        cpu_html += f'<div class="alert"><p class="alert-title">Unreadable resctrl files</p><ul>{items}</ul></div>'
 
     leak_rows = []
     for p in res.leaking_processes:
@@ -667,6 +751,9 @@ h2 {{ font: 500 clamp(1.5rem, 1rem + 1.6vw, 2.2rem)/1.05 var(--display); }}
 .alert {{ margin-top: 20px; padding: 16px 18px; border-radius: 12px; border: 1px solid rgba(245,185,66,.35); background: rgba(245,185,66,.06); }}
 .alert-title {{ font: 600 11px/1.3 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--warn); margin-bottom: 8px; }}
 .alert ul {{ display: grid; gap: 6px; font-size: 13.5px; color: var(--fg-2); }}
+.alert p {{ font-size: 13.5px; color: var(--fg-2); margin-bottom: 8px; }}
+.alert-info {{ border-color: rgba(127,220,240,.35); background: rgba(127,220,240,.06); }}
+.alert-info .alert-title {{ color: #7fdcf0; }}
 .actions {{ counter-reset: step; display: grid; gap: 14px; }}
 .actions li {{ counter-increment: step; display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 14px; align-items: start; color: var(--fg-2); }}
 .actions li::before {{ content: counter(step, decimal-leading-zero); font: 500 12px/36px var(--mono); text-align: center; color: var(--accent); border: 1px solid var(--line-strong); border-radius: 50%; height: 36px; }}
@@ -820,7 +907,7 @@ footer a:hover {{ color: var(--fg); border-color: var(--fg); }}
     <div class="kpi">
       <p class="kpi-lbl">Unconfined threads</p>
       <p class="kpi-val tone-{leak_tone}">{res.leaked_root_user_tids}</p>
-      <p class="kpi-sub">in root <code>/</code> · {res.kernel_tids_ignored} kernel threads ignored</p>
+      <p class="kpi-sub">in root <code>/</code> · {res.kernel_tids_ignored} kernel threads ignored{f" · {res.cpu_confined_root_tids} confined by CPU" if res.cpu_confined_root_tids else ""}</p>
     </div>
     <div class="kpi">
       <p class="kpi-lbl">Root <code>/</code> L3 reach</p>
@@ -830,7 +917,7 @@ footer a:hover {{ color: var(--fg); border-color: var(--fg); }}
     <div class="kpi">
       <p class="kpi-lbl">L3 geometry</p>
       <p class="kpi-val">{h.l3_way_count} ways</p>
-      <p class="kpi-sub">mask {esc(h.l3_cbm_mask_hex)} · {h.num_closids} CLOSIDs · {len(res.groups)} group(s)</p>
+      <p class="kpi-sub">mask {esc(h.l3_cbm_mask_hex)} · {h.num_closids} CLOSIDs · {len(res.groups)} group(s){" · CDP" if h.l3_cdp else ""}</p>
     </div>
   </section>
 
@@ -852,7 +939,7 @@ footer a:hover {{ color: var(--fg); border-color: var(--fg); }}
       <p class="section-note">Threads attached to no control group inherit the root mask: {reach} ways of L3. Top {n_procs} process(es) by threads in <code>/</code>.</p>
     </div>
     <div class="grid-2">
-      <div class="panel">{_render_leak_bars(res)}</div>
+      <div class="panel">{_render_leak_bars(res)}{cpu_html}</div>
       <div class="panel">
         <p class="fig-title">Assessment</p>
         <p class="assess">{esc(res.verdict_reason)}</p>
@@ -876,7 +963,7 @@ footer a:hover {{ color: var(--fg); border-color: var(--fg); }}
     </div>
     <div class="panel table-wrap">
       <table>
-        <thead><tr><th>Group</th><th>L3 mask</th><th class="num">Ways</th><th class="num">User threads</th><th class="num">Kernel threads</th><th class="num">PIDs</th></tr></thead>
+        <thead><tr><th>Group</th><th>L3 mask</th><th class="num">Ways</th><th class="num">User threads</th><th class="num">Kernel threads</th><th class="num">PIDs</th><th>CPUs</th></tr></thead>
         <tbody>{"".join(group_rows)}</tbody>
       </table>
     </div>

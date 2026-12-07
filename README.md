@@ -43,14 +43,20 @@ sudo ./resctrl-audit --summary-md
 
 # Offline demo (works on macOS or any dev machine without /sys/fs/resctrl)
 ./resctrl-audit --demo --html resctrl-audit-report.html
+
+# Cron / CI / monitoring: deterministic exit code (see below)
+sudo ./resctrl-audit --fail-on-leak --json > /var/tmp/resctrl-audit.json
 ```
 
 ### Optional standalone C11 binary (zero runtime dependencies)
 
+A minimal scanner for hosts without Python: same verdicts, CDP and `cpus_list` handling and exit codes,
+terminal or `--json` output only (no HTML or Markdown report).
+
 ```bash
 make c-tool
 sudo ./build/resctrl-leak-scan
-sudo ./build/resctrl-leak-scan --json
+sudo ./build/resctrl-leak-scan --json --fail-on-leak
 ```
 
 ---
@@ -60,7 +66,7 @@ sudo ./build/resctrl-leak-scan --json
 ### Terminal output (`./resctrl-audit --demo`)
 
 ```text
-resctrl-audit v0.1.0 (demo, 100% read-only) — baremetal-db-04.prod.internal
+resctrl-audit v0.2.0 (demo, 100% read-only) — baremetal-db-04.prod.internal
 Host: Intel(R) Xeon(R) Platinum 8488C (demo) | Linux 6.12.18-baremetal (x86_64) | 96 CPUs, 2 socket(s)
 resctrl: MOUNTED | L3 mask: 0xfff (12 ways, 15 CLOSIDs)
 ------------------------------------------------------------------------------
@@ -68,10 +74,10 @@ VERDICT: PARTIAL_LEAK — 74 of 254 user-space threads (29.1%) are leaking in ro
 Coverage: 70.9% confined (180/254 user threads) | Root leaks: 74 user threads (140 kernel threads ignored)
 
 Control groups:
-  GROUP                L3 MASK        WAYS          USER_TIDS   PIDS
-  /                    0xfff          12/12 (100%)         74      9
-  oltp-critical        0x0ff          8/12 (67%)          142     14
-  batch-bulk           0xf00          4/12 (33%)           38      4
+  GROUP                L3 MASK            WAYS          USER_TIDS   PIDS  CPUS
+  /                    0xfff              12/12 (100%)         74      9  (default)
+  oltp-critical        0x0ff              8/12 (67%)          142     14  -
+  batch-bulk           0xf00              4/12 (33%)           38      4  -
 
 Top processes leaking in root '/' (unconfined 100% L3 access):
   PID       THREADS COMM               CMDLINE
@@ -84,7 +90,23 @@ Top processes leaking in root '/' (unconfined 100% L3 access):
 
 - `--html resctrl-audit-report.html` generates a **single self-contained HTML file** with a thread-isolation donut, an L3 cache-way map showing which ways root `/` can evict, ranked root-leaking processes, a remediation curve (coverage reached as each leaking process is confined, computed from the scan itself), overlap warnings, detail tables, and a one-click `.md` download — **no JavaScript, no external CSS or fonts, zero network calls**.
 - `--summary-md` emits a compact Markdown diagnostic table designed to paste directly into Slack threads, runbooks, or an AI assistant.
-- `--fail-on-leak` returns exit code `2` whenever root leaks or unconfined workloads are detected (for cron / fleet drift checks).
+- `--fail-on-leak` makes the exit code deterministic for cron, CI and fleet drift checks (table below).
+
+### Exit codes (`--fail-on-leak`)
+
+| Code | Meaning |
+|---:|---|
+| `0` | `/sys/fs/resctrl` is mounted and readable, and no user-space thread is exposed to the root mask |
+| `1` | Root leaks or unconfined workloads detected (`PARTIAL_LEAK` or `UNCONFINED`) |
+| `2` | resctrl not mounted (`RESCTRL_UNAVAILABLE`), unreadable (`RESCTRL_UNREADABLE`), or another environment error (invalid option, report file that cannot be written) |
+
+Without `--fail-on-leak`, a completed scan always exits `0`: read the verdict from the output.
+
+### What counts as a leak
+
+- **Task groups.** A user-space thread listed in the root group's `tasks` file uses the root L3 mask; threads in a child group use that group's mask. Kernel threads are ignored.
+- **CPU-assigned groups (`cpus_list`).** Per the Linux resctrl rules, a root-group thread running on a CPU assigned to a child group uses that group's mask. A root thread whose `Cpus_allowed_list` (from `/proc/<tid>/status`) lies entirely on CPUs assigned to child groups is therefore reported as *confined by CPU-assigned groups*, not as a leak. A thread allowed on both assigned and unassigned CPUs is still counted as a leak (it uses the root mask whenever it runs outside the assigned CPUs), and so is a thread whose affinity cannot be read.
+- **CDP (`mount -o cdp`).** Code/data prioritization replaces the `L3:` schemata line with `L3CODE:` and `L3DATA:` lines and `info/L3` with `info/L3CODE` and `info/L3DATA`. Both are parsed: a group's ways are the union of its code and data masks, and overlaps with the root group are reported per line.
 
 ---
 
